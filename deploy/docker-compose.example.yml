@@ -1,0 +1,33 @@
+services:
+  llm-continuity-gateway:
+    image: ghcr.io/onprs/llm-continuity-gateway:latest
+    # 如需本地从源码构建镜像，取消下方 build 注释后执行 docker compose up -d --build
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile
+    container_name: llm-continuity-gateway
+    restart: unless-stopped
+    stop_grace_period: 2m
+    ports:
+      - "8090:8090"
+    volumes:
+      - ../configs/config.yaml:/etc/llm-continuity-gateway/config.yaml:ro
+    environment:
+      TZ: "Asia/Shanghai"
+      GATEWAY_API_KEY: "${GATEWAY_API_KEY}"
+      GATEWAY_ADMIN_KEY: "${GATEWAY_ADMIN_KEY}"
+      PROVIDER_A_KEY: "${PROVIDER_A_KEY}"
+      PROVIDER_B_KEY: "${PROVIDER_B_KEY}"
+      PROVIDER_FALLBACK_KEY: "${PROVIDER_FALLBACK_KEY}"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+    # 若使用 Redis 状态存储，取消下方 depends_on 与 redis 服务注释，并在 config.yaml 中设置 state.backend: "redis"
+    # depends_on:
+    #   - redis
+
+  # redis:
+  #   image: redis:7-alpine
+  #   restart: unless-stopped

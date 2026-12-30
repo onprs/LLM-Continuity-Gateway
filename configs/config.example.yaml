@@ -1,0 +1,245 @@
+server:
+  listen: ":8090"
+  read_header_timeout: 15s
+  idle_timeout: 120s
+  shutdown_grace_period: 90s
+  max_request_body_bytes: 33554432 # 32 MiB
+
+auth:
+  # 下游调用本网关的密钥：支持字符串简写，也支持对象形式绑定 default_group / allowed_groups
+  api_keys:
+    - "${GATEWAY_API_KEY}"
+    # - key: "${GATEWAY_GROUP_KEY}"
+    #   default_group: "balanced"
+    #   allowed_groups: ["balanced", "fallback-first"]
+  # 用于 /admin/v1/* 管理与观测端点
+  admin_api_key: "${GATEWAY_ADMIN_KEY}"
+  metrics_require_auth: false
+
+state:
+  backend: "memory" # memory | redis
+  session_ttl: 2h
+  max_sessions: 50000
+  # redis_url: "redis://redis:6379/0"
+  # redis_key_prefix: "lcg:session:"
+
+routing:
+  strategy: "weighted_score" # weighted_score | lowest_latency | ordered
+  total_attempt_budget: 90s
+  max_provider_switches: 4
+  allow_cross_tier_fallback: true
+  sticky_session:
+    enabled: true
+    prefer_same_provider: true
+    upgrade_policy: "after_idle"  # never | immediate | after_idle
+    upgrade_idle_threshold: 5m    # 仅 after_idle 生效：空闲超过缓存窗口后自动回切高优梯队
+
+staging:
+  enabled: true
+  max_staging_bytes: 4194304 # 4 MiB
+  first_semantic_timeout:
+    default: 25s
+    by_effort:
+      none: 20s
+      minimal: 20s
+      low: 20s
+      medium: 25s
+      high: 35s
+      xhigh: 50s
+      max: 50s
+
+circuit_breaker:
+  window_size: 3m
+  bucket_size: 30s
+  consecutive_failures: 2
+  min_samples: 5
+  error_rate_threshold: 0.50
+  base_cooldown: 60s
+  max_cooldown: 300s
+  ttft_baseline_ms: 8000
+  post_commit_error_weight: 0.5
+
+continuity:
+  encrypted_reasoning:
+    strip_on_provider_switch: true
+    retry_on_invalid_encrypted_error: true
+    strategy: "drop_item" # drop_item | strip_field
+  turn_limit:
+    enabled: true
+    count_mode: "grouped_turns" # grouped_turns | raw_assistant_items
+    allow_cross_tier: true      # 轮数超限时是否允许跨梯队寻找无上限提供商（网关不截断对话历史）
+    learned_limit_ttl: 6h
+  image_adaptation:
+    enabled: true
+    prefer_same_tier_compress: true          # 同梯队全限图时优先本梯队压图，避免跨梯队升价
+    prefer_sticky_compress_over_switch: true # 已粘性会话遇限图时优先原地压图保缓存
+    safety_margin_ratio: 0.95
+    max_dimension: 2048
+    quality_steps: [85, 75, 65, 55]
+    cache_max_bytes: 67108864 # 64 MiB
+    cache_ttl: 30m
+
+error_rules:
+  - name: "upstream-no-available-models"
+    priority: 10
+    status_codes: [400, 503]
+    body_patterns: ["NO_AVAILABLE_MODELS"]
+    action: "RETRY_SWITCH_PROVIDER_HARD"
+    trip_immediately: true
+  - name: "upstream-model-not-found"
+    priority: 20
+    status_codes: [400, 404]
+    body_patterns: ["model_not_found", "is not supported by any configured account", "is not supported when using"]
+    action: "RETRY_SWITCH_PROVIDER_HARD"
+    trip_immediately: true
+  - name: "upstream-service-paused"
+    priority: 30
+    status_codes: [502, 503]
+    body_patterns: ["SERVICE_PAUSED"]
+    action: "RETRY_SWITCH_PROVIDER_HARD"
+    trip_immediately: true
+
+providers:
+  - id: "provider-a"
+    enabled: true
+    tier: 1
+    weight: 100
+    base_url: "https://upstream-a.example.com"
+    api_key: "${PROVIDER_A_KEY}"
+    auth_header: "auto" # auto | bearer | x-api-key | both | none
+    # protocols 留空表示兼容全部协议；可按需限定为 ["responses", "chat_completions"] 或 ["messages"]
+    protocols: ["responses", "chat_completions"]
+    max_concurrency: 10
+    models: ["model-primary", "model-alt"]
+    model_mapping:
+      "model-primary": "model-alt"
+    headers:
+      User-Agent: "llm-continuity-gateway/1.0"
+    capabilities:
+      max_turns: 95            # 留 5 轮安全余量对应上游 100 轮上限；0 表示无限制
+      max_image_bytes: 1048576 # 1 MiB；0 表示无限制
+
+  - id: "provider-b"
+    enabled: true
+    tier: 1
+    weight: 80
+    base_url: "https://upstream-b.example.com"
+    api_key: "${PROVIDER_B_KEY}"
+    protocols: ["responses", "chat_completions"]
+    max_concurrency: 10
+    models: ["model-primary"]
+    capabilities:
+      max_turns: 0
+      max_image_bytes: 0
+
+  - id: "provider-fallback"
+    enabled: true
+    tier: 2
+    weight: 100
+    base_url: "https://fallback-upstream.example.com"
+    api_key: "${PROVIDER_FALLBACK_KEY}"
+    max_concurrency: 5
+    models: ["model-primary", "model-alt"]
+    capabilities:
+      max_turns: 0
+      max_image_bytes: 0
+
+  # Anthropic Messages 兼容上游示例（按需取消注释并设置对应环境变量）：
+  # - id: "anthropic-primary"
+  #   enabled: true
+  #   tier: 1
+  #   weight: 100
+  #   base_url: "https://anthropic-upstream.example.com"
+  #   api_key: "${ANTHROPIC_PRIMARY_KEY}"
+  #   auth_header: "auto" # messages 协议默认使用 x-api-key，中转需 Bearer 时可改为 "bearer"
+  #   protocols: ["messages"]
+  #   max_concurrency: 10
+  #   models: ["claude-sonnet-4-5", "claude-opus-4-5"]
+  #   capabilities:
+  #     max_turns: 0
+  #     max_image_bytes: 5242880 # 5 MiB
+  #
+  # 生图 / 语音生成 / 自定义决策服务等非 LLM 上游示例：
+  # - id: "image-vendor-a"
+  #   enabled: true
+  #   base_url: "https://image-a.example.com"
+  #   api_key: "${IMAGE_A_KEY}"
+  #   protocols: ["generic_http"]
+  #   models: ["image-gen-1", "*"]
+  #
+  # - id: "tts-vendor-a"
+  #   enabled: true
+  #   base_url: "https://tts-a.example.com"
+  #   api_key: "${TTS_A_KEY}"
+  #   protocols: ["generic_http"]
+  #   models: ["tts-hd", "*"]
+  #   path_mapping:
+  #     "/v1/audio/speech": "/api/v2/tts/synthesize"
+  #
+  # - id: "decision-fast"
+  #   enabled: true
+  #   base_url: "https://decision-a.example.com"
+  #   auth_header: "none"
+  #   protocols: ["generic_http"]
+  #   models: ["*"]
+
+# 多对多逻辑出口分组（可选；省略时自动将全部 providers 聚合为 default 分组）：
+# 同一物理提供商可被多个分组复用并独立覆写 tier/weight/model_mapping/path_mapping，
+# 物理并发槽位、健康评分与三态熔断状态在全部出口分组间全局共享。
+groups:
+  - id: "balanced"
+    default: true # 承接无前缀路径 /v1/* 以及 /groups/balanced/v1/*
+    adapter: "auto" # auto | responses | messages | chat_completions | generic_http
+    routing:
+      strategy: "weighted_score"
+      allow_cross_tier_fallback: true
+    members:
+      - provider: "provider-a"
+        tier: 1
+        weight: 100
+      - provider: "provider-b"
+        tier: 1
+        weight: 80
+      - provider: "provider-fallback"
+        tier: 2
+        weight: 100
+
+  - id: "fallback-first"
+    # 通过 /groups/fallback-first/v1/* 访问；同一物理提供商可在此组调整为 tier 1 主力
+    adapter: "auto"
+    routing:
+      strategy: "ordered"
+    members:
+      - provider: "provider-fallback"
+        tier: 1
+      - provider: "provider-b"
+        tier: 2
+
+  # 多模态 / 自定义能力分组示例（配合上方对应 provider 使用）：
+  # - id: "image-gen"
+  #   adapter: "generic_http"
+  #   staging:
+  #     first_semantic_timeout:
+  #       default: 45s
+  #   members:
+  #     - provider: "image-vendor-a"
+  #       tier: 1
+  #
+  # - id: "tts-voice"
+  #   adapter: "generic_http"
+  #   staging:
+  #     first_semantic_timeout:
+  #       default: 15s
+  #   members:
+  #     - provider: "tts-vendor-a"
+  #       tier: 1
+  #
+  # - id: "decision"
+  #   adapter: "generic_http"
+  #   model_field: "policy" # 从自定义 JSON 字段提取路由与熔断键
+  #   staging:
+  #     first_semantic_timeout:
+  #       default: 5s
+  #   members:
+  #     - provider: "decision-fast"
+  #       tier: 1
